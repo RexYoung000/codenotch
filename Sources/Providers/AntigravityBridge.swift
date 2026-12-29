@@ -26,6 +26,46 @@ enum AntigravityBridge {
         /// The IDE's language server and `agy --hub` refuse without the one they
         /// were started with, so it is sent wherever there is one to send.
         let csrfToken: String?
+        /// Antigravity 2.42+ answers this RPC on its plain-HTTP loopback port;
+        /// the process-table servers only ever spoke HTTPS.
+        var plainHTTP: Bool = false
+    }
+
+    /// Antigravity 2.42+ starts its language server with no `--csrf_token` on
+    /// the command line (it reads a host-bridge token from stdin), but writes
+    /// `~/.gemini/antigravity/daemon/hub_<port>.json` with the live pid, ports
+    /// and CSRF token. Read that, keeping only files whose pid is still alive,
+    /// because a crashed server leaves its file behind.
+    static func discoverFromDaemonFiles(
+        directory: URL = URL(fileURLWithPath: NSHomeDirectory())
+            .appendingPathComponent(".gemini/antigravity/daemon")
+    ) -> [Endpoint] {
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        let sorted = files
+            .filter { $0.lastPathComponent.hasPrefix("hub_") && $0.pathExtension == "json" }
+            .sorted {
+                let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return a > b
+            }
+        var endpoints: [Endpoint] = []
+        for file in sorted {
+            guard let data = try? Data(contentsOf: file),
+                  let info = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let token = info["csrfToken"] as? String, !token.isEmpty
+            else { continue }
+            if let pid = (info["pid"] as? NSNumber)?.int32Value, pid > 0, kill(pid, 0) != 0, errno == ESRCH {
+                continue
+            }
+            if let port = (info["httpPort"] as? NSNumber)?.intValue, port > 0 {
+                endpoints.append(Endpoint(ports: [port], csrfToken: token, plainHTTP: true))
+            }
+            if let port = (info["httpsPort"] as? NSNumber)?.intValue, port > 0 {
+                endpoints.append(Endpoint(ports: [port], csrfToken: token, plainHTTP: false))
+            }
+        }
+        return endpoints
     }
 
     /// Antigravity is built on Codeium's stack, and the header still says so.
@@ -243,6 +283,7 @@ enum AntigravityBridge {
         for port in endpoint.ports {
             do {
                 let windows = try await quota(port: port, token: endpoint.csrfToken,
+                                              plainHTTP: endpoint.plainHTTP,
                                               session: session)
                 if !windows.isEmpty { return windows }
             } catch {
@@ -253,10 +294,27 @@ enum AntigravityBridge {
         return []
     }
 
-    private static func quota(port: Int, token: String?,
+    private static func quota(port: Int, token: String?, plainHTTP: Bool = false,
+                              session: URLSession) async throws -> [LimitWindow] {
+        if plainHTTP {
+            return try await quota(scheme: "http", port: port, token: token, session: session)
+        }
+        do {
+            return try await quota(scheme: "https", port: port, token: token, session: session)
+        } catch {
+            // Standalone Antigravity loopback listeners can serve plain HTTP
+            // and reject TLS with NSURLErrorSecureConnectionFailed (-1200 /
+            // -9836, "tlsv1 alert protocol version"). Retry over HTTP on
+            // loopback only when the TLS handshake itself fails (#625).
+            guard isTLSHandshakeError(error) else { throw error }
+            return try await quota(scheme: "http", port: port, token: token, session: session)
+        }
+    }
+
+    private static func quota(scheme: String, port: Int, token: String?,
                               session: URLSession) async throws -> [LimitWindow] {
         var request = URLRequest(
-            url: URL(string: "https://127.0.0.1:\(port)\(service)")!
+            url: URL(string: "\(scheme)://127.0.0.1:\(port)\(service)")!
         )
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -280,6 +338,24 @@ enum AntigravityBridge {
             )
         }
         return windows(in: data)
+    }
+
+    /// Whether an error came from a TLS/SSL handshake failure (such as
+    /// `NSURLErrorSecureConnectionFailed` / `-1200`), indicating a loopback
+    /// port that serves plain HTTP rather than HTTPS.
+    static func isTLSHandshakeError(_ error: Error) -> Bool {
+        if let urlError = error as? URLError, urlError.code == .secureConnectionFailed {
+            return true
+        }
+        let nsError = error as NSError
+        if (nsError.domain == NSURLErrorDomain || nsError.domain == "kCFErrorDomainCFNetwork"),
+           nsError.code == NSURLErrorSecureConnectionFailed {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isTLSHandshakeError(underlying)
+        }
+        return false
     }
 
     /// Turns the quota summary into limit windows.

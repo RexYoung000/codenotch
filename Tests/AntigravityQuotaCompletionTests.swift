@@ -5,18 +5,23 @@ import XCTest
 /// not the whole account. These are the two shapes, reduced to what matters.
 final class AntigravityQuotaCompletionTests: XCTestCase {
     private var savedFamily: String?
+    private var savedLimit: String?
 
-    /// The headline follows the stored family, so these cases pin the one
-    /// they are about rather than read whatever this Mac has chosen.
+    /// The headline follows the stored family and cadence, so these cases pin
+    /// the ones they are about rather than read whatever this Mac has chosen.
     override func setUp() {
         super.setUp()
         savedFamily = UserDefaults.standard.string(forKey: "antigravityHeadlineModel")
+        savedLimit = UserDefaults.standard.string(forKey: "antigravityHeadlineLimit")
         UserDefaults.standard.set(AntigravityHeadlineModel.gemini.rawValue, forKey: "antigravityHeadlineModel")
+        UserDefaults.standard.set(AntigravityHeadlineLimit.automatic.rawValue, forKey: "antigravityHeadlineLimit")
     }
 
     override func tearDown() {
         if let savedFamily { UserDefaults.standard.set(savedFamily, forKey: "antigravityHeadlineModel") }
         else { UserDefaults.standard.removeObject(forKey: "antigravityHeadlineModel") }
+        if let savedLimit { UserDefaults.standard.set(savedLimit, forKey: "antigravityHeadlineLimit") }
+        else { UserDefaults.standard.removeObject(forKey: "antigravityHeadlineLimit") }
         super.tearDown()
     }
 
@@ -106,4 +111,99 @@ final class AntigravityQuotaCompletionTests: XCTestCase {
         XCTAssertEqual(merged.first { $0.id == headlineAfter }?.group, "Gemini Models")
         XCTAssertEqual(provider.resolveWeeklyID(for: merged), "gemini-weekly")
     }
+
+    func testCompletedWindowsRefreshesExpiredTokenBeforeQueryingCloudCode() async throws {
+        CompletionRefreshStub.reset()
+        defer {
+            CompletionRefreshStub.reset()
+            AntigravityCredentials.forgetCached(for: .default())
+        }
+        let directPayload = self.directPayload
+        CompletionRefreshStub.handler = { request in
+            if request.url?.host == "oauth2.googleapis.com" {
+                let body = Data(#"{"access_token":"fresh-token","expires_in":3600,"token_type":"Bearer"}"#.utf8)
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200,
+                                               httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                return (response, body)
+            }
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200,
+                                           httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            return (response, directPayload)
+        }
+
+        let expired = AntigravityCredentials(
+            accessToken: "expired-token",
+            expiresAt: Date(timeIntervalSince1970: 100),
+            authMethod: "consumer",
+            projectId: "proj-1",
+            email: "test@example.com",
+            refreshToken: "refresh-1",
+            clientID: "client-id",
+            clientSecret: "client-secret",
+            tokenURI: "https://oauth2.googleapis.com/token"
+        )
+        let provider = AntigravityProvider(
+            session: CompletionRefreshStub.session(),
+            cli: nil,
+            now: { Date(timeIntervalSince1970: 1_800_000_000) },
+            completionCredentials: { expired }
+        )
+        let bridged = windows(bridgePayload)
+        let maybeCompleted = await provider.completedWindows(bridged)
+        let completed = try XCTUnwrap(maybeCompleted)
+        XCTAssertTrue(completed.contains { $0.id == "gemini-5h" })
+        XCTAssertEqual(CompletionRefreshStub.recordedHosts.first, "oauth2.googleapis.com")
+        XCTAssertEqual(CompletionRefreshStub.recordedAuthHeaders.last, "Bearer fresh-token")
+    }
+}
+
+private final class CompletionRefreshStub: URLProtocol {
+    private static let lock = NSLock()
+    nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+    nonisolated(unsafe) static var recordedHosts: [String] = []
+    nonisolated(unsafe) static var recordedAuthHeaders: [String] = []
+
+    static func reset() {
+        lock.lock()
+        handler = nil
+        recordedHosts = []
+        recordedAuthHeaders = []
+        lock.unlock()
+    }
+
+    static func session() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [CompletionRefreshStub.self]
+        return URLSession(configuration: config)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lock.lock()
+        if let host = request.url?.host {
+            Self.recordedHosts.append(host)
+        }
+        if let auth = request.value(forHTTPHeaderField: "Authorization") {
+            Self.recordedAuthHeaders.append(auth)
+        }
+        let handler = Self.handler
+        Self.lock.unlock()
+
+        guard let handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.unknown))
+            return
+        }
+        do {
+            let (response, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
 }

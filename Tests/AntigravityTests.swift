@@ -681,6 +681,70 @@ final class AntigravityCountSnapshotTests: XCTestCase {
 /// actually returns the weekly figure, because it is the route Antigravity
 /// itself uses.
 final class AntigravityBridgeTests: XCTestCase {
+    /// Antigravity 2.42+ puts no `--csrf_token` on the language server's
+    /// command line; the port and token are only in its daemon file. A file
+    /// left by a server that has since exited must not be tried.
+    func testDiscoversLiveServerFromDaemonFile() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let live = #"{"pid":\#(getpid()),"httpsPort":0,"httpPort":63883,"lsVersion":"2.42.0","csrfToken":"abc","subclientType":"hub"}"#
+        try Data(live.utf8).write(to: dir.appendingPathComponent("hub_63883.json"))
+        let dead = #"{"pid":999999,"httpsPort":0,"httpPort":1111,"csrfToken":"zzz"}"#
+        try Data(dead.utf8).write(to: dir.appendingPathComponent("hub_1111.json"))
+        XCTAssertEqual(AntigravityBridge.discoverFromDaemonFiles(directory: dir),
+                       [AntigravityBridge.Endpoint(ports: [63883], csrfToken: "abc", plainHTTP: true)])
+    }
+
+    func testQuotaUsesPlainHTTPForPlainHTTPEndpoint() async throws {
+        LoopbackBridgeStub.reset()
+        defer { LoopbackBridgeStub.reset() }
+        LoopbackBridgeStub.handler = { [real] request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200,
+                                           httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            return (response, real)
+        }
+        let endpoint = AntigravityBridge.Endpoint(ports: [63883], csrfToken: "abc", plainHTTP: true)
+        let windows = try await AntigravityBridge.quota(from: endpoint, session: LoopbackBridgeStub.session())
+        XCTAssertEqual(LoopbackBridgeStub.requestedSchemes, ["http"])
+        XCTAssertEqual(windows.count, 2)
+    }
+
+    func testQuotaFallsBackToHTTPOnTLSHandshakeError() async throws {
+        LoopbackBridgeStub.reset()
+        defer { LoopbackBridgeStub.reset() }
+        LoopbackBridgeStub.handler = { [real] request in
+            if request.url?.scheme == "https" {
+                throw URLError(.secureConnectionFailed)
+            }
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200,
+                                           httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            return (response, real)
+        }
+        let endpoint = AntigravityBridge.Endpoint(ports: [63883], csrfToken: "abc", plainHTTP: false)
+        let windows = try await AntigravityBridge.quota(from: endpoint, session: LoopbackBridgeStub.session())
+        XCTAssertEqual(LoopbackBridgeStub.requestedSchemes, ["https", "http"])
+        XCTAssertEqual(windows.count, 2)
+    }
+
+    func testQuotaDoesNotFallbackToHTTPOnNonTLSError() async {
+        LoopbackBridgeStub.reset()
+        defer { LoopbackBridgeStub.reset() }
+        LoopbackBridgeStub.handler = { _ in
+            throw URLError(.timedOut)
+        }
+        let endpoint = AntigravityBridge.Endpoint(ports: [63883], csrfToken: "abc", plainHTTP: false)
+        do {
+            _ = try await AntigravityBridge.quota(from: endpoint, session: LoopbackBridgeStub.session())
+            XCTFail("Expected timedOut error")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .timedOut)
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        XCTAssertEqual(LoopbackBridgeStub.requestedSchemes, ["https"])
+    }
+
     /// Verbatim from the running language server.
     private let real = Data("""
     {"response":{"groups":[
@@ -2799,6 +2863,52 @@ private final class QuotaEndpointStub: URLProtocol {
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(body.utf8))
         client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+private final class LoopbackBridgeStub: URLProtocol {
+    private static let lock = NSLock()
+    nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+    nonisolated(unsafe) static var requestedSchemes: [String] = []
+
+    static func reset() {
+        lock.lock()
+        handler = nil
+        requestedSchemes = []
+        lock.unlock()
+    }
+
+    static func session() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [LoopbackBridgeStub.self]
+        return URLSession(configuration: config)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lock.lock()
+        if let scheme = request.url?.scheme {
+            Self.requestedSchemes.append(scheme)
+        }
+        let handler = Self.handler
+        Self.lock.unlock()
+
+        guard let handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.unknown))
+            return
+        }
+        do {
+            let (response, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
     }
 
     override func stopLoading() {}
